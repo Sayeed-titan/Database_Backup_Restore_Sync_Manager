@@ -7,6 +7,51 @@
         <vm:SyncViewModel />
     </UserControl.DataContext>
 
+    <UserControl.Resources>
+        <!-- One card of tickable names (tables, or functions & procedures) with its own search -->
+        <DataTemplate x:Key="CheckListCard" DataType="{x:Type vm:SyncCheckList}">
+            <Border Style="{StaticResource Card}" Padding="16">
+                <StackPanel>
+                    <DockPanel Margin="0,0,0,8">
+                        <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
+                            <Button Style="{StaticResource GhostButton}" Command="{Binding SelectAllCommand}" Content="{Binding AllText}" Padding="9,3" FontSize="10" Margin="0,0,6,0" />
+                            <Button Style="{StaticResource GhostButton}" Command="{Binding SelectNoneCommand}" Content="{Binding NoneText}" Padding="9,3" FontSize="10" />
+                        </StackPanel>
+                        <TextBlock DockPanel.Dock="Left" Text="{Binding Title}" Style="{StaticResource CardTitle}" VerticalAlignment="Center" />
+                        <TextBlock Text="{Binding Summary}" Foreground="{DynamicResource Secondary}" FontSize="11" Margin="10,1,8,0" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" />
+                    </DockPanel>
+                    <TextBox Style="{StaticResource SearchBox}" Tag="{Binding SearchHint}" Margin="0,0,0,8"
+                             Text="{Binding Search, UpdateSourceTrigger=PropertyChanged, Delay=150}" />
+                    <Border BorderBrush="{DynamicResource BorderSoft}" BorderThickness="1" CornerRadius="8" Height="180">
+                        <Grid>
+                            <TextBlock Text="{Binding EmptyText}" Foreground="{DynamicResource Muted}" FontSize="12" TextWrapping="Wrap" Margin="12,10" />
+                            <!-- Virtualized: a schema can hold thousands of functions -->
+                            <ItemsControl ItemsSource="{Binding View}" VirtualizingPanel.IsVirtualizing="True" VirtualizingPanel.ScrollUnit="Pixel" Focusable="False">
+                                <ItemsControl.Template>
+                                    <ControlTemplate TargetType="ItemsControl">
+                                        <ScrollViewer CanContentScroll="True" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" Padding="10,6" Focusable="False">
+                                            <ItemsPresenter />
+                                        </ScrollViewer>
+                                    </ControlTemplate>
+                                </ItemsControl.Template>
+                                <ItemsControl.ItemsPanel>
+                                    <ItemsPanelTemplate>
+                                        <VirtualizingStackPanel />
+                                    </ItemsPanelTemplate>
+                                </ItemsControl.ItemsPanel>
+                                <ItemsControl.ItemTemplate>
+                                    <DataTemplate>
+                                        <CheckBox Style="{StaticResource DesignCheck}" Content="{Binding Name}" ToolTip="{Binding Name}" IsChecked="{Binding IsChecked, Mode=TwoWay}" Margin="0,3" />
+                                    </DataTemplate>
+                                </ItemsControl.ItemTemplate>
+                            </ItemsControl>
+                        </Grid>
+                    </Border>
+                </StackPanel>
+            </Border>
+        </DataTemplate>
+    </UserControl.Resources>
+
     <Grid Background="{DynamicResource AppBg}">
         <Grid.RowDefinitions>
             <RowDefinition Height="*" />
@@ -35,7 +80,7 @@
                                       ItemsSource="{Binding Profiles}" SelectedItem="{Binding SourceProfile}" DisplayMemberPath="Name" Margin="0,0,0,10" />
                             <TextBlock Text="SCHEMA" Style="{StaticResource FieldLabel}" />
                             <ComboBox Style="{StaticResource InputCombo}" ItemContainerStyle="{StaticResource InputComboItem}"
-                                      ItemsSource="{Binding SourceSchemas}" SelectedItem="{Binding SourceSchema}" />
+                                      ItemsSource="{Binding SourceSchemas}" SelectedItem="{Binding SourceSchema}" ctrl:ComboSearch.IsEnabled="True" />
                         </StackPanel>
                     </Border>
 
@@ -52,7 +97,7 @@
                             <TextBlock Text="SCHEMA" Style="{StaticResource FieldLabel}" />
                             <ComboBox Style="{StaticResource InputCombo}" ItemContainerStyle="{StaticResource InputComboItem}"
                                       IsEditable="True" Text="{Binding TargetSchema, UpdateSourceTrigger=PropertyChanged}"
-                                      ItemsSource="{Binding TargetSchemas}" />
+                                      ItemsSource="{Binding TargetSchemas}" ctrl:ComboSearch.IsEnabled="True" />
                         </StackPanel>
                     </Border>
                 </Grid>
@@ -102,59 +147,8 @@
                         <ColumnDefinition Width="*" />
                     </Grid.ColumnDefinitions>
 
-                    <Border Grid.Column="0" Style="{StaticResource Card}" Padding="16">
-                        <StackPanel>
-                            <Grid Margin="0,0,0,8">
-                                <Grid.ColumnDefinitions>
-                                    <ColumnDefinition Width="*" />
-                                    <ColumnDefinition Width="Auto" />
-                                </Grid.ColumnDefinitions>
-                                <TextBlock Grid.Column="0" Text="TABLES" Style="{StaticResource CardTitle}" VerticalAlignment="Center" />
-                                <StackPanel Grid.Column="1" Orientation="Horizontal">
-                                    <Button Style="{StaticResource GhostButton}" Command="{Binding SelectAllTablesCommand}" Content="ALL" Padding="9,3" FontSize="10" Margin="0,0,6,0" />
-                                    <Button Style="{StaticResource GhostButton}" Command="{Binding SelectNoneTablesCommand}" Content="NONE" Padding="9,3" FontSize="10" />
-                                </StackPanel>
-                            </Grid>
-                            <Border BorderBrush="{DynamicResource BorderSoft}" BorderThickness="1" CornerRadius="8">
-                                <ScrollViewer Height="180" VerticalScrollBarVisibility="Auto" Padding="10,6">
-                                    <ItemsControl ItemsSource="{Binding AvailableTables}">
-                                        <ItemsControl.ItemTemplate>
-                                            <DataTemplate>
-                                                <CheckBox Style="{StaticResource DesignCheck}" Content="{Binding Label}" IsChecked="{Binding IsChecked, Mode=TwoWay}" Margin="0,3" />
-                                            </DataTemplate>
-                                        </ItemsControl.ItemTemplate>
-                                    </ItemsControl>
-                                </ScrollViewer>
-                            </Border>
-                        </StackPanel>
-                    </Border>
-
-                    <Border Grid.Column="2" Style="{StaticResource Card}" Padding="16">
-                        <StackPanel>
-                            <Grid Margin="0,0,0,8">
-                                <Grid.ColumnDefinitions>
-                                    <ColumnDefinition Width="*" />
-                                    <ColumnDefinition Width="Auto" />
-                                </Grid.ColumnDefinitions>
-                                <TextBlock Grid.Column="0" Text="FUNCTIONS &amp; PROCEDURES" Style="{StaticResource CardTitle}" VerticalAlignment="Center" />
-                                <StackPanel Grid.Column="1" Orientation="Horizontal">
-                                    <Button Style="{StaticResource GhostButton}" Command="{Binding SelectAllRoutinesCommand}" Content="ALL" Padding="9,3" FontSize="10" Margin="0,0,6,0" />
-                                    <Button Style="{StaticResource GhostButton}" Command="{Binding SelectNoneRoutinesCommand}" Content="NONE" Padding="9,3" FontSize="10" />
-                                </StackPanel>
-                            </Grid>
-                            <Border BorderBrush="{DynamicResource BorderSoft}" BorderThickness="1" CornerRadius="8">
-                                <ScrollViewer Height="180" VerticalScrollBarVisibility="Auto" Padding="10,6">
-                                    <ItemsControl ItemsSource="{Binding AvailableRoutines}">
-                                        <ItemsControl.ItemTemplate>
-                                            <DataTemplate>
-                                                <CheckBox Style="{StaticResource DesignCheck}" Content="{Binding Label}" IsChecked="{Binding IsChecked, Mode=TwoWay}" Margin="0,3" />
-                                            </DataTemplate>
-                                        </ItemsControl.ItemTemplate>
-                                    </ItemsControl>
-                                </ScrollViewer>
-                            </Border>
-                        </StackPanel>
-                    </Border>
+                    <ContentControl Grid.Column="0" Content="{Binding Tables}" ContentTemplate="{StaticResource CheckListCard}" Focusable="False" />
+                    <ContentControl Grid.Column="2" Content="{Binding Routines}" ContentTemplate="{StaticResource CheckListCard}" Focusable="False" />
                 </Grid>
 
                 <!-- Dry run + note -->
