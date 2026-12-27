@@ -1,10 +1,10 @@
-﻿# PgBackupManager 3.0.2
+﻿# PgBackupManager 3.0.3
 
-- Built: 2026-12-27 13:32
-- Git: a8d1874 (+ uncommitted changes)
-- Installer: PgBackupManager-Setup-3.0.2.exe (74.2 MB)
-- SHA256: BBE81C90280E2C0D2346C7010DA2463E4918EDBFFB753C496D2247D5C4A2AC1B
+- Built: 2026-12-27 14:13
+- Git: 386ad18 (+ uncommitted changes)
+- Installer: PgBackupManager-Setup-3.0.3.exe (74.2 MB)
+- SHA256: CC1DF4A1D4C6D9F11AAB88100D55BDFF18DE4C718234E9EBED1DC4F0661963F0
 
 ## Notes
 
-Sync: functions/procedures whose return columns, parameter names or defaults changed are now dropped and recreated (owner, permissions and comment kept) instead of stopping with error 42P13. Ones used by a view, trigger etc. are left unchanged and reported. Dry run flags both.
+Sync safety: refuses to sync a schema into itself; a Full Refresh that fails keeps the old rows; Mirror no longer deletes rows when the key contains a date, timestamp or boolean. Sync screen: search in the schema dropdowns, tables and functions, ticked counts, and lists that reload when the profile changes. Also fixed: error 42P13 for changed functions without parameters.
