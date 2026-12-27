@@ -68,6 +68,9 @@ public sealed class SchemaSyncRunner
             await src.OpenAsync(ct);
             await tgt.OpenAsync(ct);
 
+            var recreated = new List<string>();
+            var leftUnchanged = new List<string>();
+
             if (o.SyncSchema)
             {
                 await EnsureTargetSchemaAsync(tgt, o, ct);
@@ -118,10 +121,21 @@ public sealed class SchemaSyncRunner
                     ct.ThrowIfCancellationRequested();
                     await SyncTableSchemaAsync(src, tgt, o, table, ct);
                 }
-                foreach (var routine in o.RoutineSignatures)
+                if (o.RoutineSignatures.Count > 0)
                 {
-                    ct.ThrowIfCancellationRequested();
-                    await SyncRoutineAsync(src, tgt, o, routine, ct);
+                    // Loaded once for the whole schema rather than per routine, so a
+                    // remote target doesn't pay an extra round trip for each one.
+                    var srcShapes = (await GetRoutineShapesAsync(src, o.SourceSchema, o.TargetSchema, ct)).ToDictionary(r => r.Signature);
+                    var tgtShapes = (await GetRoutineShapesAsync(tgt, o.TargetSchema, o.TargetSchema, ct)).ToDictionary(r => r.Key);
+                    foreach (var routine in o.RoutineSignatures)
+                    {
+                        ct.ThrowIfCancellationRequested();
+                        RoutineShape? tgtShape = null;
+                        if (srcShapes.TryGetValue(routine, out var srcShape)) tgtShapes.TryGetValue(srcShape.Key, out tgtShape);
+                        var outcome = await SyncRoutineAsync(src, tgt, o, routine, srcShape, tgtShape, ct);
+                        if (outcome == RoutineOutcome.Recreated) recreated.Add(SplitSignature(routine).Name);
+                        if (outcome == RoutineOutcome.LeftUnchanged) leftUnchanged.Add(SplitSignature(routine).Name);
+                    }
                 }
             }
 
@@ -134,7 +148,18 @@ public sealed class SchemaSyncRunner
                 }
             }
 
+            // Repeated at the end: one flagged routine is easy to miss among hundreds of log lines.
+            if (recreated.Count > 0)
+                Log($">> {recreated.Count} function(s)/procedure(s) {(o.DryRun ? "would be " : "")}dropped and recreated: {string.Join(", ", recreated)}");
+            if (leftUnchanged.Count > 0)
+                Log($">> {leftUnchanged.Count} function(s)/procedure(s) {(o.DryRun ? "would be " : "")}left unchanged because other objects use them: {string.Join(", ", leftUnchanged)}");
+
             var summary = o.DryRun ? "Dry run complete — no changes were made." : "Sync complete.";
+            if (o.DryRun && recreated.Count > 0)
+                summary += $" {recreated.Count} function(s)/procedure(s) would be dropped and recreated.";
+            if (leftUnchanged.Count > 0)
+                summary = (o.DryRun ? summary : "Sync finished.") +
+                          $" {leftUnchanged.Count} function(s)/procedure(s) {(o.DryRun ? "would be " : "")}left unchanged — see the log.";
             Log(">> " + summary);
             return new SyncResult(true, summary);
         }
@@ -219,7 +244,11 @@ public sealed class SchemaSyncRunner
         }
     }
 
-    private async Task SyncRoutineAsync(NpgsqlConnection src, NpgsqlConnection tgt, SyncOptions o, string signature, CancellationToken ct)
+    private enum RoutineOutcome { Replaced, Recreated, LeftUnchanged, NotFound }
+
+    private async Task<RoutineOutcome> SyncRoutineAsync(
+        NpgsqlConnection src, NpgsqlConnection tgt, SyncOptions o, string signature,
+        RoutineShape? srcShape, RoutineShape? tgtShape, CancellationToken ct)
     {
         var (name, args) = SplitSignature(signature);
         const string sql = @"
@@ -235,17 +264,133 @@ WHERE n.nspname=@s AND p.proname=@n AND pg_get_function_identity_arguments(p.oid
         if (def is null)
         {
             Log($"  [routine] '{signature}' not found in source — skipped.");
-            return;
+            return RoutineOutcome.NotFound;
         }
 
         if (!string.Equals(o.SourceSchema, o.TargetSchema, StringComparison.OrdinalIgnoreCase))
             def = RenameSchemaInText(def, o.SourceSchema, o.TargetSchema);
+
+        if (srcShape != null && tgtShape != null && RecreateReason(srcShape, tgtShape) is { } reason)
+        {
+            var users = await GetRoutineDependentsAsync(tgt, tgtShape.Oid, ct);
+            if (users.Count > 0)
+            {
+                Log($">> [routine] {signature}: {reason}. That needs a DROP, but it is used by {string.Join(", ", users)} -> " +
+                    (o.DryRun ? "would be left unchanged." : "left unchanged."));
+                return RoutineOutcome.LeftUnchanged;
+            }
+
+            Log((o.DryRun ? ">> [DRY RUN] would DROP and recreate routine " : ">> [applying] DROP and recreate routine ") + $"{signature}: {reason}");
+            if (!o.DryRun) await RecreateRoutineAsync(tgt, tgtShape.Oid, def, ct);
+            return RoutineOutcome.Recreated;
+        }
 
         Log((o.DryRun ? "  [DRY RUN] would CREATE OR REPLACE routine " : "  [applying] CREATE OR REPLACE routine ") + signature);
         if (!o.DryRun)
         {
             await using var apply = new NpgsqlCommand(def, tgt);
             await apply.ExecuteNonQueryAsync(ct);
+        }
+        return RoutineOutcome.Replaced;
+    }
+
+    // Why CREATE OR REPLACE would refuse to update tgt with src's definition
+    // (SQLSTATE 42P13), or null when a plain replace is allowed. Mirrors the
+    // checks PostgreSQL makes, and is catalog-only so a dry run can use it too.
+    internal static string? RecreateReason(RoutineShape src, RoutineShape tgt)
+    {
+        if (src.Returns != tgt.Returns)
+            return $"return type changes from {tgt.Returns} to {src.Returns}";
+
+        // A single OUT/TABLE column comes back as that type itself, not a record;
+        // PostgreSQL allows renaming it, so only record-shaped results are compared.
+        if (src.Returns is "record" or "SETOF record" or "procedure" && !src.OutColumns.SequenceEqual(tgt.OutColumns))
+        {
+            var added = src.OutColumns.Except(tgt.OutColumns).ToList();
+            var removed = tgt.OutColumns.Except(src.OutColumns).ToList();
+            var parts = new List<string>();
+            if (added.Count > 0) parts.Add("new: " + string.Join(", ", added));
+            if (removed.Count > 0) parts.Add("gone: " + string.Join(", ", removed));
+            return $"return columns change ({(parts.Count > 0 ? string.Join("; ", parts) : "different order")})";
+        }
+
+        // Naming a previously unnamed parameter is allowed; renaming one is not.
+        for (int i = 0; i < tgt.InputNames.Length; i++)
+        {
+            var now = i < src.InputNames.Length ? src.InputNames[i] : "";
+            if (tgt.InputNames[i] != "" && tgt.InputNames[i] != now)
+                return $"parameter {tgt.InputNames[i]} is now {(now == "" ? "unnamed" : now)}";
+        }
+
+        return src.DefaultCount < tgt.DefaultCount ? "a parameter default is removed" : null;
+    }
+
+    // CREATE OR REPLACE keeps the owner, permissions and comment; a DROP loses
+    // them, so they are read first and put back. All in one transaction: if any
+    // step fails, the original routine is still there.
+    private static async Task RecreateRoutineAsync(NpgsqlConnection tgt, uint oid, string createSql, CancellationToken ct)
+    {
+        await using var tx = await tgt.BeginTransactionAsync(ct);
+
+        string sig, owner, acl;
+        string? comment;
+        await using (var read = new NpgsqlCommand(@"
+SELECT oid::regprocedure::text, pg_get_userbyid(proowner)::text,
+       coalesce(proacl, acldefault('f', proowner))::text, obj_description(oid, 'pg_proc')
+FROM pg_proc WHERE oid=@oid", tgt))
+        {
+            read.Parameters.AddWithValue("oid", NpgsqlDbType.Oid, oid);
+            await using var r = await read.ExecuteReaderAsync(ct);
+            if (!await r.ReadAsync(ct)) throw new InvalidOperationException("The routine was removed from the target while syncing.");
+            sig = r.GetString(0);
+            owner = r.GetString(1);
+            acl = r.GetString(2);
+            comment = r.IsDBNull(3) ? null : r.GetString(3);
+        }
+
+        await ExecAsync($"DROP ROUTINE {sig}"); // no CASCADE, on purpose
+        await ExecAsync(createSql);
+
+        await ExecGeneratedAsync(@"
+SELECT format('ALTER ROUTINE %s OWNER TO %I', oid::regprocedure, @owner)
+FROM pg_proc WHERE oid = CAST(@sig AS regprocedure) AND pg_get_userbyid(proowner) <> @owner", ("owner", owner));
+
+        await ExecGeneratedAsync(@"
+WITH me AS (SELECT oid, proowner, proacl FROM pg_proc WHERE oid = CAST(@sig AS regprocedure)),
+old AS (SELECT grantee, is_grantable FROM aclexplode(CAST(@acl AS aclitem[]))),
+cur AS (SELECT a.grantee, a.is_grantable FROM me, aclexplode(coalesce(me.proacl, acldefault('f', me.proowner))) a),
+todo AS (
+    SELECT 1 AS step, x.* FROM (SELECT * FROM cur EXCEPT SELECT * FROM old) x
+    UNION ALL
+    SELECT 2, x.* FROM (SELECT * FROM old EXCEPT SELECT * FROM cur) x),
+named AS (SELECT step, is_grantable, CASE WHEN grantee = 0 THEN 'PUBLIC' ELSE quote_ident(pg_get_userbyid(grantee)) END AS who FROM todo)
+SELECT CASE WHEN step = 1 THEN format('REVOKE ALL ON ROUTINE %s FROM %s', me.oid::regprocedure, who)
+            ELSE format('GRANT EXECUTE ON ROUTINE %s TO %s', me.oid::regprocedure, who) || CASE WHEN is_grantable THEN ' WITH GRANT OPTION' ELSE '' END END
+FROM named, me ORDER BY step", ("acl", acl));
+
+        if (comment != null)
+            await ExecGeneratedAsync("SELECT format('COMMENT ON ROUTINE %s IS %L', CAST(@sig AS regprocedure), @comment)", ("comment", comment));
+
+        await tx.CommitAsync(ct);
+
+        async Task ExecAsync(string sql)
+        {
+            await using var cmd = new NpgsqlCommand(sql, tgt);
+            await cmd.ExecuteNonQueryAsync(ct);
+        }
+
+        // Runs a query that returns SQL statements (names quoted by the server), then runs those.
+        async Task ExecGeneratedAsync(string sql, (string Name, string Value) arg)
+        {
+            var statements = new List<string>();
+            await using (var cmd = new NpgsqlCommand(sql, tgt))
+            {
+                cmd.Parameters.AddWithValue("sig", NpgsqlDbType.Text, sig);
+                cmd.Parameters.AddWithValue(arg.Name, NpgsqlDbType.Text, arg.Value);
+                await using var r = await cmd.ExecuteReaderAsync(ct);
+                while (await r.ReadAsync(ct)) statements.Add(r.GetString(0));
+            }
+            foreach (var s in statements) await ExecAsync(s);
         }
     }
 
@@ -538,6 +683,61 @@ WHERE n.nspname=@s AND p.proname=@n AND pg_get_function_identity_arguments(p.oid
     // --------------------------------------------------------------- catalog
 
     private sealed record ColumnInfo(string Name, string SqlType, string DataType);
+
+    // Key = name + input types, which is what PostgreSQL itself uses to decide
+    // whether CREATE OR REPLACE hits an existing routine. Signature can't be used
+    // for that: it also contains the parameter names.
+    internal sealed record RoutineShape(
+        string Signature, string Key, uint Oid, string Returns, string[] OutColumns, string[] InputNames, int DefaultCount);
+
+    // typeSchema: types living in `schema` are reported under this name, so the
+    // two sides still compare equal when Sync is renaming the schema.
+    private static async Task<List<RoutineShape>> GetRoutineShapesAsync(NpgsqlConnection conn, string schema, string typeSchema, CancellationToken ct)
+    {
+        static string TypeName(string oid) => $@"(SELECT CASE tn.nspname WHEN 'pg_catalog' THEN format_type(ty.oid, NULL) WHEN @s THEN @t || '.' || ty.typname ELSE tn.nspname || '.' || ty.typname END
+    FROM pg_type ty JOIN pg_namespace tn ON tn.oid = ty.typnamespace WHERE ty.oid = {oid})";
+
+        var sql = $@"
+SELECT p.proname || '(' || pg_get_function_identity_arguments(p.oid) || ')',
+       p.proname || '(' || array_to_string(ARRAY(
+           SELECT {TypeName("a.t")} FROM unnest(p.proargtypes::oid[]) WITH ORDINALITY a(t, i) ORDER BY a.i), ', ') || ')',
+       p.oid,
+       CASE WHEN p.prokind = 'p' THEN 'procedure' ELSE CASE WHEN p.proretset THEN 'SETOF ' ELSE '' END || {TypeName("p.prorettype")} END,
+       ARRAY(SELECT coalesce(a.name, '') || ' ' || {TypeName("a.t")}
+             FROM unnest(p.proallargtypes, p.proargmodes, p.proargnames) WITH ORDINALITY a(t, mode, name, i)
+             WHERE a.mode IN ('o', 'b', 't') ORDER BY a.i),
+       ARRAY(SELECT coalesce(a.name, '')
+             FROM unnest(p.proargnames, p.proargmodes) WITH ORDINALITY a(name, mode, i)
+             WHERE a.mode IS NULL OR a.mode IN ('i', 'b', 'v') ORDER BY a.i),
+       p.pronargdefaults::int
+FROM pg_proc p
+JOIN pg_namespace n ON n.oid = p.pronamespace
+WHERE n.nspname = @s AND p.prokind IN ('f', 'p')";
+        await using var cmd = new NpgsqlCommand(sql, conn);
+        cmd.Parameters.AddWithValue("s", schema);
+        cmd.Parameters.AddWithValue("t", typeSchema);
+        var list = new List<RoutineShape>();
+        await using var r = await cmd.ExecuteReaderAsync(ct);
+        while (await r.ReadAsync(ct))
+            list.Add(new RoutineShape(r.GetString(0), r.GetString(1), r.GetFieldValue<uint>(2), r.GetString(3),
+                r.GetFieldValue<string[]>(4), r.GetFieldValue<string[]>(5), r.GetInt32(6)));
+        return list;
+    }
+
+    // Views, triggers, defaults, indexes... built on the routine. Any of these
+    // either blocks a DROP or would silently be dropped along with it.
+    private static async Task<List<string>> GetRoutineDependentsAsync(NpgsqlConnection conn, uint oid, CancellationToken ct)
+    {
+        const string sql = @"
+SELECT DISTINCT pg_describe_object(classid, objid, objsubid)
+FROM pg_depend WHERE refclassid = 'pg_proc'::regclass AND refobjid = @oid ORDER BY 1";
+        await using var cmd = new NpgsqlCommand(sql, conn);
+        cmd.Parameters.AddWithValue("oid", NpgsqlDbType.Oid, oid);
+        var list = new List<string>();
+        await using var r = await cmd.ExecuteReaderAsync(ct);
+        while (await r.ReadAsync(ct)) list.Add(r.GetString(0));
+        return list;
+    }
 
     private static async Task<bool> TableExistsAsync(NpgsqlConnection conn, string schema, string table, CancellationToken ct)
     {
