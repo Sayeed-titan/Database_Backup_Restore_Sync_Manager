@@ -131,10 +131,11 @@ public sealed class SchemaSyncRunner
                     {
                         ct.ThrowIfCancellationRequested();
                         RoutineShape? tgtShape = null;
-                        if (srcShapes.TryGetValue(routine, out var srcShape)) tgtShapes.TryGetValue(srcShape.Key, out tgtShape);
+                        var (name, routineArgs) = SplitSignature(routine); // no parameters = listed as plain "name", without "()"
+                        if (srcShapes.TryGetValue($"{name}({routineArgs})", out var srcShape)) tgtShapes.TryGetValue(srcShape.Key, out tgtShape);
                         var outcome = await SyncRoutineAsync(src, tgt, o, routine, srcShape, tgtShape, ct);
-                        if (outcome == RoutineOutcome.Recreated) recreated.Add(SplitSignature(routine).Name);
-                        if (outcome == RoutineOutcome.LeftUnchanged) leftUnchanged.Add(SplitSignature(routine).Name);
+                        if (outcome == RoutineOutcome.Recreated) recreated.Add(name);
+                        if (outcome == RoutineOutcome.LeftUnchanged) leftUnchanged.Add(name);
                     }
                 }
             }
