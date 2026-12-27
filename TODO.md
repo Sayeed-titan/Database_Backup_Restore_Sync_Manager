@@ -20,9 +20,10 @@
 ### Sync gaps (each one reproduced on a throwaway PG18, 2026-12-27)
 
 Data loss - fix first:
-- [ ] Same source and target schema is allowed. Full Refresh then empties the tables and reports "Sync complete" (it truncates before it reads).
-- [ ] Mirror deletes every row when the primary key contains a date, timestamp or boolean, and reports "Sync complete" (keys are compared as .NET text vs PostgreSQL text).
-- [ ] Full Refresh truncates before the reload is known to work: if the reload fails, the target table stays empty.
+- [ ] Changing a column to a narrower type silently cuts existing target data: varchar(50) -> varchar(5) shortens text, numeric loses decimals, timestamp -> date loses the time. Sync reports success and dry run gives no warning.
+- [x] Same source and target schema: now refused, also when reached under another host name (3.0.3).
+- [x] Mirror deleted every row when the primary key contained a date, timestamp or boolean: keys are now compared as their real types (3.0.3).
+- [x] Full Refresh left the table empty when the reload failed: truncate and load are now one transaction, after the source has been read (3.0.3).
 
 Sync stops with an error:
 - [ ] Data for a child table is written before its parent (alphabetical order) -> foreign key error. Full Refresh cannot truncate a table that others reference.

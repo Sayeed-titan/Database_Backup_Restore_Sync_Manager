@@ -68,6 +68,14 @@ public sealed class SchemaSyncRunner
             await src.OpenAsync(ct);
             await tgt.OpenAsync(ct);
 
+            // Syncing a schema into itself is never useful, and Full Refresh would empty it.
+            if (o.SourceSchema == o.TargetSchema && await IsSameDatabaseAsync(src, tgt, ct))
+            {
+                const string same = "Source and target are the same schema in the same database. Nothing was changed - pick a different source or target.";
+                Log(">> ERROR: " + same);
+                return new SyncResult(false, same);
+            }
+
             var recreated = new List<string>();
             var leftUnchanged = new List<string>();
 
@@ -174,6 +182,26 @@ public sealed class SchemaSyncRunner
             Log($">> ERROR: {ex.Message}");
             return new SyncResult(false, ex.Message);
         }
+    }
+
+    // Asks the server rather than comparing the profiles: one database can be reached
+    // as localhost, 127.0.0.1, a DNS alias or through a tunnel. Advisory locks belong to
+    // a single database, so the second connection is refused only if it is in the same one.
+    private static async Task<bool> IsSameDatabaseAsync(NpgsqlConnection src, NpgsqlConnection tgt, CancellationToken ct)
+    {
+        var key = Random.Shared.NextInt64();
+        async Task<bool> RunAsync(NpgsqlConnection conn, string function)
+        {
+            await using var cmd = new NpgsqlCommand($"SELECT {function}(@k)", conn);
+            cmd.Parameters.AddWithValue("k", key);
+            return await cmd.ExecuteScalarAsync(ct) is true;
+        }
+
+        await RunAsync(src, "pg_try_advisory_lock");
+        var free = await RunAsync(tgt, "pg_try_advisory_lock");
+        if (free) await RunAsync(tgt, "pg_advisory_unlock");
+        await RunAsync(src, "pg_advisory_unlock");
+        return !free;
     }
 
     // ---------------------------------------------------------------- schema
@@ -482,18 +510,11 @@ FROM named, me ORDER BY step", ("acl", acl));
     {
         Log($"  [data] '{table}': FULL REFRESH" + (o.DryRun
             ? " (dry run — would TRUNCATE target then reload every row from source)"
-            : " — truncating target and reloading..."));
+            : " — replacing every row in the target..."));
         if (o.DryRun) return;
 
         if (string.IsNullOrEmpty(o.PgDumpExe) || string.IsNullOrEmpty(o.PsqlExe))
             throw new InvalidOperationException("pg_dump.exe / psql.exe not configured — set them in Settings for Full Refresh.");
-
-        await using (var tgtConn = new NpgsqlConnection(o.TargetProfile.BuildConnectionString(o.TargetPassword)))
-        {
-            await tgtConn.OpenAsync(ct);
-            await using var trunc = new NpgsqlCommand($"TRUNCATE TABLE \"{o.TargetSchema}\".\"{table}\";", tgtConn);
-            await trunc.ExecuteNonQueryAsync(ct);
-        }
 
         var dumpFile = Path.Combine(Path.GetTempPath(), $"sync_{Guid.NewGuid():N}.sql");
         var renamedFile = Path.Combine(Path.GetTempPath(), $"sync_{Guid.NewGuid():N}_renamed.sql");
@@ -509,18 +530,21 @@ FROM named, me ORDER BY step", ("acl", acl));
                 $"--table=\"{o.SourceSchema}\".\"{table}\"", "--no-owner", "--no-privileges", "--no-password",
             };
             var dumpExit = await RunLogged(o.PgDumpExe!, dumpArgs, srcEnv, ct);
-            if (dumpExit != 0) throw new InvalidOperationException($"pg_dump failed (exit {dumpExit}) loading data for '{table}'.");
+            if (dumpExit != 0) throw new InvalidOperationException($"pg_dump failed (exit {dumpExit}) reading '{table}'. The target table was not changed.");
 
             RenameOrCopy(dumpFile, renamedFile, o.SourceSchema, o.TargetSchema);
 
+            // The TRUNCATE runs in the same transaction as the load, and only once the
+            // source has been read: if anything fails, the old rows are still there.
             var restoreArgs = new List<string>
             {
                 $"--host={o.TargetProfile.EndpointHost}", $"--port={o.TargetProfile.EndpointPort}",
                 $"--username={o.TargetProfile.Username}", $"--dbname={o.TargetProfile.Database}",
-                "--no-password", "--no-psqlrc", "--single-transaction", "-v", "ON_ERROR_STOP=1", $"--file={renamedFile}",
+                "--no-password", "--no-psqlrc", "--single-transaction", "-v", "ON_ERROR_STOP=1",
+                $"--command=TRUNCATE TABLE \"{o.TargetSchema}\".\"{table}\"", $"--file={renamedFile}",
             };
             var restoreExit = await RunLogged(o.PsqlExe!, restoreArgs, tgtEnv, ct);
-            if (restoreExit != 0) throw new InvalidOperationException($"psql failed (exit {restoreExit}) loading data for '{table}'.");
+            if (restoreExit != 0) throw new InvalidOperationException($"psql failed (exit {restoreExit}) loading data for '{table}'. Its old rows were kept.");
         }
         finally
         {
@@ -590,7 +614,7 @@ FROM named, me ORDER BY step", ("acl", acl));
             }
             else
             {
-                var deleted = await DeleteExtraRowsAsync(tgt, o.TargetSchema, table, pk, keysSeen!, ct);
+                var deleted = await DeleteExtraRowsAsync(tgt, o.TargetSchema, table, pk, pkIndexes.Select(i => dbTypes[i]).ToList(), keysSeen!, ct);
                 Log($"    deleted {deleted} row(s) from target not present in source.");
             }
         }
@@ -633,10 +657,12 @@ FROM named, me ORDER BY step", ("acl", acl));
     }
 
     private static async Task<int> DeleteExtraRowsAsync(
-        NpgsqlConnection tgt, string schema, string table, List<string> pk, List<object?[]> keepKeys, CancellationToken ct)
+        NpgsqlConnection tgt, string schema, string table, List<string> pk, List<NpgsqlDbType> pkTypes, List<object?[]> keepKeys, CancellationToken ct)
     {
+        // Same column types as the table itself. Comparing keys as text doesn't work: .NET and
+        // PostgreSQL write dates and booleans differently, so no key matched and every row was deleted.
         var tempCols = pk.Select((_, i) => $"k{i}").ToList();
-        var createSql = $"CREATE TEMP TABLE sync_keep_keys ({string.Join(", ", tempCols.Select(c => $"{c} text"))});";
+        var createSql = $"CREATE TEMP TABLE sync_keep_keys AS SELECT {string.Join(", ", pk.Select((c, i) => $"\"{c}\" AS k{i}"))} FROM \"{schema}\".\"{table}\" WITH NO DATA;";
         await using (var create = new NpgsqlCommand(createSql, tgt))
             await create.ExecuteNonQueryAsync(ct);
 
@@ -658,10 +684,8 @@ FROM named, me ORDER BY step", ("acl", acl));
                         if (c > 0) values.Append(',');
                         var pname = $"k{p++}";
                         values.Append('@').Append(pname);
-                        cmd.Parameters.Add(new NpgsqlParameter(pname, NpgsqlDbType.Text)
-                        {
-                            Value = (object?)slice[r][c]?.ToString() ?? DBNull.Value
-                        });
+                        var type = pkTypes[c] == NpgsqlDbType.Unknown ? NpgsqlDbType.Text : pkTypes[c];
+                        cmd.Parameters.Add(new NpgsqlParameter(pname, type) { Value = slice[r][c] ?? DBNull.Value });
                     }
                     values.Append(')');
                 }
@@ -669,7 +693,7 @@ FROM named, me ORDER BY step", ("acl", acl));
                 await using (cmd) await cmd.ExecuteNonQueryAsync(ct);
             }
 
-            var joinCond = string.Join(" AND ", pk.Select((c, i) => $"t.\"{c}\"::text = k.k{i}"));
+            var joinCond = string.Join(" AND ", pk.Select((c, i) => $"t.\"{c}\" = k.k{i}"));
             var deleteSql = $"DELETE FROM \"{schema}\".\"{table}\" t WHERE NOT EXISTS (SELECT 1 FROM sync_keep_keys k WHERE {joinCond});";
             await using var del = new NpgsqlCommand(deleteSql, tgt);
             return await del.ExecuteNonQueryAsync(ct);
